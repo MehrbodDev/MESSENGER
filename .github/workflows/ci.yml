@@ -18,17 +18,17 @@ jobs:
         env:
           POSTGRES_USER: messenger
           POSTGRES_PASSWORD: local-dev-change-me
-          POSTGRES_DB: messenger
+          POSTGRES_DB: messenger_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U messenger -d messenger"
+          --health-cmd "pg_isready -U messenger -d messenger_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
 
     env:
-      MESSENGER_TEST_DATABASE_URL: postgres://messenger:local-dev-change-me@localhost:5432/messenger?sslmode=disable
+      MESSENGER_TEST_DATABASE_URL: postgres://messenger:local-dev-change-me@localhost:5432/messenger_test?sslmode=disable
 
     steps:
       - name: Checkout
