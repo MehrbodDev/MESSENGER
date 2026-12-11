@@ -12,9 +12,13 @@ import (
 	"time"
 
 	"github.com/MehrbodDev/MESSENGER/backend/internal/config"
+	"github.com/MehrbodDev/MESSENGER/backend/internal/httpapi"
+	"github.com/MehrbodDev/MESSENGER/backend/internal/identity"
 	"github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/nats"
-	"github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/postgres"
+	postgresinfra "github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/postgres"
 	redisinfra "github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/redis"
+	postgresrepo "github.com/MehrbodDev/MESSENGER/backend/internal/repository/postgres"
+	"github.com/MehrbodDev/MESSENGER/backend/internal/session"
 )
 
 type healthResponse struct {
@@ -39,7 +43,7 @@ func main() {
 	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	db, err := postgres.Connect(startupCtx, cfg.PostgresURL)
+	db, err := postgresinfra.Connect(startupCtx, cfg.PostgresURL)
 	if err != nil {
 		log.Fatalf("PostgreSQL connection failed: %v", err)
 	}
@@ -62,12 +66,33 @@ func main() {
 	}
 	defer messageBus.Close()
 
+	// Initialize repositories.
+	userRepository := postgresrepo.NewUserRepository(db)
+	sessionRepository := postgresrepo.NewSessionRepository(db)
+
+	// Initialize application services.
+	identityService := identity.NewService(userRepository)
+	sessionService := session.NewService(sessionRepository)
+
+	// Initialize HTTP handlers.
+	authHandler := httpapi.NewAuthHandler(
+		identityService,
+		sessionService,
+	)
+
 	mux := http.NewServeMux()
 
+	// Authentication routes.
+	authHandler.RegisterRoutes(mux)
+
+	// Health endpoint.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, healthResponse{Status: "ok"})
+		writeJSON(w, http.StatusOK, healthResponse{
+			Status: "ok",
+		})
 	})
 
+	// Readiness endpoint.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		checkCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
@@ -125,6 +150,7 @@ func main() {
 	select {
 	case <-ctx.Done():
 		log.Println("Shutdown signal received")
+
 	case err := <-serverErr:
 		if !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("HTTP server failed: %v", err)
