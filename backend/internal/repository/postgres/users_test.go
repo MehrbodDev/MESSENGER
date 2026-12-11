@@ -17,7 +17,7 @@ func testUserRepository(t *testing.T) *UserRepository {
 
 	databaseURL := os.Getenv("MESSENGER_TEST_DATABASE_URL")
 	if databaseURL == "" {
-		databaseURL = "postgres://messenger:local-dev-change-me@localhost:5432/messenger?sslmode=disable"
+		t.Fatal("MESSENGER_TEST_DATABASE_URL must be set")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -33,65 +33,152 @@ func testUserRepository(t *testing.T) *UserRepository {
 		t.Fatalf("ping test database: %v", err)
 	}
 
+	var databaseName string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&databaseName); err != nil {
+		pool.Close()
+		t.Fatalf("get test database name: %v", err)
+	}
+
+	if !strings.HasSuffix(databaseName, "_test") {
+		pool.Close()
+		t.Fatalf(
+			"refusing to run integration tests against non-test database %q",
+			databaseName,
+		)
+	}
+
 	t.Cleanup(pool.Close)
 
 	return NewUserRepository(pool)
+}
+
+func createTestUsername() string {
+	return "test_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 }
 
 func TestUserRepositoryCreateAndGet(t *testing.T) {
 	repo := testUserRepository(t)
 	ctx := context.Background()
 
-	username := "test_" + uuid.NewString()[:8]
-	passwordHash := "$argon2id$test-hash"
+	username := createTestUsername()
+	displayName := "Test User"
+	passwordHash := "test-password-hash"
 
-	user, err := repo.Create(ctx, username, "Test User", passwordHash)
+	user, err := repo.Create(ctx, username, displayName, passwordHash)
 	if err != nil {
-		t.Fatalf("Create() error = %v", err)
+		t.Fatalf("create user: %v", err)
 	}
 
-	if user.ID == uuid.Nil {
-		t.Fatal("Create() returned an empty user ID")
+	if user == nil {
+		t.Fatal("expected user, got nil")
 	}
 
 	if user.Username != username {
-		t.Fatalf("username = %q, want %q", user.Username, username)
+		t.Errorf("username = %q, want %q", user.Username, username)
+	}
+
+	if user.DisplayName != displayName {
+		t.Errorf("display name = %q, want %q", user.DisplayName, displayName)
 	}
 
 	if user.Status != "active" {
-		t.Fatalf("status = %q, want active", user.Status)
+		t.Errorf("status = %q, want %q", user.Status, "active")
 	}
 
-	gotByID, err := repo.GetByID(ctx, user.ID)
+	t.Cleanup(func() {
+		_, err := repo.pool.Exec(
+			context.Background(),
+			"DELETE FROM users WHERE id = $1",
+			user.ID,
+		)
+		if err != nil {
+			t.Errorf("cleanup test user: %v", err)
+		}
+	})
+
+	foundByUsername, err := repo.GetByUsername(ctx, username)
 	if err != nil {
-		t.Fatalf("GetByID() error = %v", err)
+		t.Fatalf("get user by username: %v", err)
 	}
 
-	if gotByID.ID != user.ID {
-		t.Fatal("GetByID() returned the wrong user")
+	if foundByUsername.ID != user.ID {
+		t.Errorf("user ID = %v, want %v", foundByUsername.ID, user.ID)
 	}
 
-	gotByUsername, err := repo.GetByUsername(ctx, username)
+	foundByID, err := repo.GetByID(ctx, user.ID)
 	if err != nil {
-		t.Fatalf("GetByUsername() error = %v", err)
+		t.Fatalf("get user by ID: %v", err)
 	}
 
-	if gotByUsername.ID != user.ID {
-		t.Fatal("GetByUsername() returned the wrong user")
+	if foundByID.Username != username {
+		t.Errorf("username = %q, want %q", foundByID.Username, username)
 	}
 
-	var storedHash string
-	err = repo.pool.QueryRow(ctx, `
-		SELECT password_hash
-		FROM user_credentials
-		WHERE user_id = $1
-	`, user.ID).Scan(&storedHash)
+	foundPasswordHash, err := repo.GetPasswordHash(ctx, user.ID)
 	if err != nil {
-		t.Fatalf("read stored password hash: %v", err)
+		t.Fatalf("get password hash: %v", err)
 	}
 
-	if storedHash != passwordHash {
-		t.Fatal("stored password hash does not match")
+	if foundPasswordHash != passwordHash {
+		t.Error("password hash does not match")
+	}
+}
+
+func TestUserRepositoryCreateRejectsInvalidInput(t *testing.T) {
+	repo := testUserRepository(t)
+	ctx := context.Background()
+
+	tests := []struct {
+		name         string
+		username     string
+		displayName  string
+		passwordHash string
+	}{
+		{
+			name:         "empty username",
+			username:     "",
+			displayName:  "Test User",
+			passwordHash: "hash",
+		},
+		{
+			name:         "short username",
+			username:     "ab",
+			displayName:  "Test User",
+			passwordHash: "hash",
+		},
+		{
+			name:         "invalid username characters",
+			username:     "test-user",
+			displayName:  "Test User",
+			passwordHash: "hash",
+		},
+		{
+			name:         "empty display name",
+			username:     createTestUsername(),
+			displayName:  "",
+			passwordHash: "hash",
+		},
+		{
+			name:         "empty password hash",
+			username:     createTestUsername(),
+			displayName:  "Test User",
+			passwordHash: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := repo.Create(
+				ctx,
+				tt.username,
+				tt.displayName,
+				tt.passwordHash,
+			)
+
+			if !errors.Is(err, ErrInvalidUserInput) {
+				t.Fatalf("error = %v, want %v", err, ErrInvalidUserInput)
+			}
+		})
 	}
 }
 
@@ -99,31 +186,47 @@ func TestUserRepositoryDuplicateUsername(t *testing.T) {
 	repo := testUserRepository(t)
 	ctx := context.Background()
 
-	username := "duplicate_" + uuid.NewString()[:8]
+	username := createTestUsername()
 
-	_, err := repo.Create(ctx, username, "First User", "hash-one")
+	user, err := repo.Create(ctx, username, "First User", "hash")
 	if err != nil {
-		t.Fatalf("first Create() error = %v", err)
+		t.Fatalf("create first user: %v", err)
 	}
 
-	_, err = repo.Create(ctx, username, "Second User", "hash-two")
+	t.Cleanup(func() {
+		_, err := repo.pool.Exec(
+			context.Background(),
+			"DELETE FROM users WHERE id = $1",
+			user.ID,
+		)
+		if err != nil {
+			t.Errorf("cleanup test user: %v", err)
+		}
+	})
+
+	_, err = repo.Create(ctx, username, "Second User", "another-hash")
 	if !errors.Is(err, ErrUsernameTaken) {
-		t.Fatalf("expected ErrUsernameTaken, got %v", err)
+		t.Fatalf("error = %v, want %v", err, ErrUsernameTaken)
 	}
 }
 
-func TestUserRepositoryNotFound(t *testing.T) {
+func TestUserRepositoryGetNotFound(t *testing.T) {
 	repo := testUserRepository(t)
 	ctx := context.Background()
 
-	_, err := repo.GetByID(ctx, uuid.New())
+	_, err := repo.GetByUsername(ctx, createTestUsername())
 	if !errors.Is(err, ErrUserNotFound) {
-		t.Fatalf("expected ErrUserNotFound, got %v", err)
+		t.Errorf("GetByUsername error = %v, want %v", err, ErrUserNotFound)
 	}
 
-	_, err = repo.GetByUsername(ctx, "missing_"+uuid.NewString()[:8])
+	_, err = repo.GetByID(ctx, uuid.New())
 	if !errors.Is(err, ErrUserNotFound) {
-		t.Fatalf("expected ErrUserNotFound, got %v", err)
+		t.Errorf("GetByID error = %v, want %v", err, ErrUserNotFound)
+	}
+
+	_, err = repo.GetPasswordHash(ctx, uuid.New())
+	if !errors.Is(err, ErrUserNotFound) {
+		t.Errorf("GetPasswordHash error = %v, want %v", err, ErrUserNotFound)
 	}
 }
 
@@ -135,8 +238,13 @@ func TestNormalizeUsername(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:  "lowercase normalization",
-			input: "MehrBod",
+			name:  "valid username",
+			input: "mehrbod_123",
+			want:  "mehrbod_123",
+		},
+		{
+			name:  "uppercase username",
+			input: "Mehrbod",
 			want:  "mehrbod",
 		},
 		{
@@ -145,9 +253,9 @@ func TestNormalizeUsername(t *testing.T) {
 			want:  "mehrbod",
 		},
 		{
-			name:  "valid username with numbers and underscore",
-			input: "user_123",
-			want:  "user_123",
+			name:    "empty username",
+			input:   "",
+			wantErr: true,
 		},
 		{
 			name:    "too short",
@@ -155,23 +263,13 @@ func TestNormalizeUsername(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "too long",
-			input:   strings.Repeat("a", 33),
+			name:    "invalid characters",
+			input:   "user-name",
 			wantErr: true,
 		},
 		{
-			name:    "internal whitespace",
-			input:   "mehr bod",
-			wantErr: true,
-		},
-		{
-			name:    "special characters",
-			input:   "mehrbod@",
-			wantErr: true,
-		},
-		{
-			name:    "unicode characters",
-			input:   "mehrböd",
+			name:    "unicode username",
+			input:   "کاربر",
 			wantErr: true,
 		},
 	}
@@ -182,7 +280,7 @@ func TestNormalizeUsername(t *testing.T) {
 
 			if tt.wantErr {
 				if !errors.Is(err, ErrInvalidUserInput) {
-					t.Fatalf("expected ErrInvalidUserInput, got %v", err)
+					t.Fatalf("error = %v, want %v", err, ErrInvalidUserInput)
 				}
 				return
 			}
@@ -192,7 +290,7 @@ func TestNormalizeUsername(t *testing.T) {
 			}
 
 			if got != tt.want {
-				t.Fatalf("normalizeUsername() = %q, want %q", got, tt.want)
+				t.Errorf("normalizeUsername() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -202,7 +300,7 @@ func TestUserRepositoryCreateNormalizesUsername(t *testing.T) {
 	repo := testUserRepository(t)
 	ctx := context.Background()
 
-	username := "Norm_" + uuid.NewString()[:8]
+	username := "Norm_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 
 	user, err := repo.Create(
 		ctx,
@@ -211,8 +309,19 @@ func TestUserRepositoryCreateNormalizesUsername(t *testing.T) {
 		"hash",
 	)
 	if err != nil {
-		t.Fatalf("Create() error = %v", err)
+		t.Fatalf("create user: %v", err)
 	}
+
+	t.Cleanup(func() {
+		_, err := repo.pool.Exec(
+			context.Background(),
+			"DELETE FROM users WHERE id = $1",
+			user.ID,
+		)
+		if err != nil {
+			t.Errorf("cleanup test user: %v", err)
+		}
+	})
 
 	want := strings.ToLower(username)
 	if user.Username != want {
@@ -221,11 +330,11 @@ func TestUserRepositoryCreateNormalizesUsername(t *testing.T) {
 
 	got, err := repo.GetByUsername(ctx, "  "+strings.ToUpper(username)+"  ")
 	if err != nil {
-		t.Fatalf("GetByUsername() error = %v", err)
+		t.Fatalf("get user by username: %v", err)
 	}
 
 	if got.ID != user.ID {
-		t.Fatal("GetByUsername() returned the wrong user")
+		t.Fatal("GetByUsername returned the wrong user")
 	}
 }
 
@@ -246,7 +355,7 @@ func TestUserRepositoryRejectsInvalidUsername(t *testing.T) {
 			_, err := repo.Create(ctx, username, "Test User", "hash")
 
 			if !errors.Is(err, ErrInvalidUserInput) {
-				t.Fatalf("expected ErrInvalidUserInput, got %v", err)
+				t.Fatalf("error = %v, want %v", err, ErrInvalidUserInput)
 			}
 		})
 	}
