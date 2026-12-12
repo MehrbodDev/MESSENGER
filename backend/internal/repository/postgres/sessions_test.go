@@ -31,6 +31,19 @@ func createTestSession(t *testing.T, repo *SessionRepository, userRepo *UserRepo
 		t.Fatalf("create test user: %v", err)
 	}
 
+	// Deleting the user cascades to credentials, devices, sessions, and
+	// refresh-token history, keeping the shared test database clean.
+	t.Cleanup(func() {
+		_, err := userRepo.pool.Exec(
+			context.Background(),
+			"DELETE FROM users WHERE id = $1",
+			user.ID,
+		)
+		if err != nil {
+			t.Errorf("cleanup session test user: %v", err)
+		}
+	})
+
 	accessHash := make([]byte, 32)
 	refreshHash := make([]byte, 32)
 

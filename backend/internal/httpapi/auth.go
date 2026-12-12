@@ -315,7 +315,16 @@ func decodeJSON(
 	r *http.Request,
 	destination any,
 ) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return decodeJSONLimit(w, r, destination, 1<<20)
+}
+
+func decodeJSONLimit(
+	w http.ResponseWriter,
+	r *http.Request,
+	destination any,
+	maxBytes int64,
+) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()

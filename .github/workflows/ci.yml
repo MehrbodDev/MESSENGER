@@ -57,6 +57,10 @@ jobs:
         working-directory: backend
         run: go test -count=1 ./...
 
+      - name: Race Test
+        working-directory: backend
+        run: go test -race -count=1 ./...
+
       - name: Vet
         working-directory: backend
         run: go vet ./...

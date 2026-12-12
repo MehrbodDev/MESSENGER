@@ -17,6 +17,7 @@ import (
 	"github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/nats"
 	postgresinfra "github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/postgres"
 	redisinfra "github.com/MehrbodDev/MESSENGER/backend/internal/infrastructure/redis"
+	"github.com/MehrbodDev/MESSENGER/backend/internal/messaging"
 	postgresrepo "github.com/MehrbodDev/MESSENGER/backend/internal/repository/postgres"
 	"github.com/MehrbodDev/MESSENGER/backend/internal/session"
 )
@@ -69,21 +70,32 @@ func main() {
 	// Initialize repositories.
 	userRepository := postgresrepo.NewUserRepository(db)
 	sessionRepository := postgresrepo.NewSessionRepository(db)
+	conversationRepository := postgresrepo.NewConversationRepository(db)
+	messageRepository := postgresrepo.NewMessageRepository(db)
 
 	// Initialize application services.
 	identityService := identity.NewService(userRepository)
 	sessionService := session.NewService(sessionRepository)
+	messagingService := messaging.NewService(
+		conversationRepository,
+		messageRepository,
+	)
 
 	// Initialize HTTP handlers.
 	authHandler := httpapi.NewAuthHandler(
 		identityService,
 		sessionService,
 	)
+	authMiddleware := httpapi.NewAuthMiddleware(sessionService)
+	messagingHandler := httpapi.NewMessagingHandler(messagingService)
 
 	mux := http.NewServeMux()
 
 	// Authentication routes.
 	authHandler.RegisterRoutes(mux)
+
+	// Authenticated messaging routes.
+	messagingHandler.RegisterRoutes(mux, authMiddleware.Require)
 
 	// Health endpoint.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
